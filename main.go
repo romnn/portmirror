@@ -7,9 +7,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -50,7 +53,7 @@ func run(host string, skip map[int]bool, interval time.Duration) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	s := session{host: host, socket: filepath.Join(dir, "ctl")}
 
 	// The master keeps the terminal so ssh can prompt for a password or host key.
@@ -59,12 +62,17 @@ func run(host string, skip map[int]bool, interval time.Duration) error {
 	if err := master.Start(); err != nil {
 		return err
 	}
-	exited := make(chan error, 1)
-	go func() { exited <- master.Wait() }()
+	// exited closes once the master ends, after masterErr holds its result.
+	var masterErr error
+	exited := make(chan struct{})
+	go func() {
+		masterErr = master.Wait()
+		close(exited)
+	}()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// Closing the master tears down every forward with it.
+	// Closing the master also ends every relay that runs through it.
 	defer func() {
 		_ = master.Process.Signal(syscall.SIGTERM)
 		<-exited
@@ -74,15 +82,14 @@ func run(host string, skip map[int]bool, interval time.Duration) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case err := <-exited:
-			exited <- err
-			return fmt.Errorf("ssh exited before connecting: %v", err)
+		case <-exited:
+			return fmt.Errorf("ssh exited before connecting: %v", masterErr)
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
 	log.Printf("connected to %s, mirroring its listening ports", host)
 
-	m := mirror{session: s, skip: skip, active: map[int]string{}, warned: map[int]bool{}}
+	m := mirror{session: s, skip: skip, active: map[int]forward{}, warned: map[int]bool{}}
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
@@ -94,9 +101,8 @@ func run(host string, skip map[int]bool, interval time.Duration) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case err := <-exited:
-			exited <- err
-			return fmt.Errorf("ssh connection closed: %v", err)
+		case <-exited:
+			return fmt.Errorf("ssh connection closed: %v", masterErr)
 		case <-tick.C:
 		}
 	}
@@ -109,44 +115,115 @@ type session struct {
 	socket string
 }
 
-func (s session) ssh(args ...string) (string, error) {
+func (s session) command(args ...string) *exec.Cmd {
 	full := append([]string{"-S", s.socket}, args...)
-	full = append(full, s.host)
-	return s.output(exec.Command("ssh", full...))
-}
-
-func (s session) output(cmd *exec.Cmd) (string, error) {
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return string(out), nil
+	return exec.Command("ssh", append(full, s.host)...)
 }
 
 func (s session) ready() bool {
-	_, err := s.ssh("-O", "check")
-	return err == nil
+	return s.command("-O", "check").Run() == nil
 }
 
 func (s session) listeners() (map[int]string, error) {
-	out, err := s.output(exec.Command("ssh", "-S", s.socket, s.host, "ss", "-Htln"))
+	cmd := s.command()
+	cmd.Args = append(cmd.Args, "ss", "-Htln")
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
-	return parseListeners(out), nil
+	return parseListeners(string(out)), nil
 }
 
-// forwardSpec binds both loopback addresses here, because macOS resolves
+// forward is one mirrored port: local listeners whose connections are relayed
+// to target on the remote host.
+type forward struct {
+	target    string
+	listeners []net.Listener
+}
+
+func (f forward) close() {
+	for _, ln := range f.listeners {
+		_ = ln.Close()
+	}
+}
+
+// listenAddrs returns the local addresses that serve port.
+//
+// macOS lets an unprivileged process bind a port below 1024 only on the
+// wildcard address, so such a port listens on every interface and relays only
+// loopback peers.
+// Other ports listen on both loopback addresses, because macOS resolves
 // *.localhost to ::1 before 127.0.0.1.
-func forwardSpec(port int, target string) string {
-	return fmt.Sprintf("localhost:%d:%s:%d", port, target, port)
+func listenAddrs(port int) []string {
+	p := strconv.Itoa(port)
+	if port < 1024 {
+		return []string{":" + p}
+	}
+	return []string{net.JoinHostPort("127.0.0.1", p), net.JoinHostPort("::1", p)}
+}
+
+func (s session) open(port int, target string) (forward, error) {
+	f := forward{target: target}
+	remote := fmt.Sprintf("%s:%d", target, port)
+	for _, addr := range listenAddrs(port) {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			f.close()
+			return forward{}, err
+		}
+		f.listeners = append(f.listeners, ln)
+		go s.serve(ln, remote)
+	}
+	return f, nil
+}
+
+func (s session) serve(ln net.Listener, remote string) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				log.Printf("! %s: %v", ln.Addr(), err)
+			}
+			return
+		}
+		go s.relay(conn, remote)
+	}
+}
+
+// relay copies one connection to remote through an `ssh -W` client of the
+// master.
+func (s session) relay(conn net.Conn, remote string) {
+	defer func() { _ = conn.Close() }()
+	// Wildcard listeners also accept connections from other machines, which
+	// must not reach the remote host's private services.
+	if peer, ok := conn.RemoteAddr().(*net.TCPAddr); !ok || !peer.IP.IsLoopback() {
+		return
+	}
+	cmd := s.command("-W", remote)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return
+	}
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = conn, &stderr
+	if err := cmd.Start(); err != nil {
+		log.Printf("! %s: %v", remote, err)
+		return
+	}
+	go func() {
+		_, _ = io.Copy(stdin, conn)
+		_ = stdin.Close()
+	}()
+	if err := cmd.Wait(); err != nil {
+		log.Printf("! %s: %s", remote, strings.TrimSpace(stderr.String()))
+	}
 }
 
 type mirror struct {
 	session
-	skip map[int]bool
-	// active maps each forwarded port to the remote address it reaches.
-	active map[int]string
+	skip   map[int]bool
+	active map[int]forward
 	// warned holds ports already reported as unforwardable, so a port that
 	// stays blocked is logged once rather than on every scan.
 	warned map[int]bool
@@ -154,13 +231,11 @@ type mirror struct {
 
 func (m *mirror) reconcile(want map[int]string) {
 	// Close forwards whose remote listener went away or moved
-	for port, target := range m.active {
-		if want[port] == target {
+	for port, f := range m.active {
+		if want[port] == f.target {
 			continue
 		}
-		if _, err := m.ssh("-O", "cancel", "-L", forwardSpec(port, target)); err != nil {
-			log.Printf("! %d: cancel failed: %v", port, err)
-		}
+		f.close()
 		delete(m.active, port)
 		log.Printf("- %d", port)
 	}
@@ -180,11 +255,12 @@ func (m *mirror) reconcile(want map[int]string) {
 			m.warn(port, "local port is in use, skipped until it frees up")
 			continue
 		}
-		if _, err := m.ssh("-O", "forward", "-L", forwardSpec(port, target)); err != nil {
+		f, err := m.open(port, target)
+		if err != nil {
 			m.warn(port, err.Error())
 			continue
 		}
-		m.active[port] = target
+		m.active[port] = f
 		delete(m.warned, port)
 		log.Printf("+ %d -> %s:%d", port, target, port)
 	}
@@ -203,7 +279,7 @@ func localInUse(port int) bool {
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 200*time.Millisecond)
 		if err == nil {
-			conn.Close()
+			_ = conn.Close()
 			return true
 		}
 	}
@@ -211,7 +287,7 @@ func localInUse(port int) bool {
 }
 
 // parseListeners reads `ss -Htln` output and maps each port worth mirroring to
-// the remote address the forward should connect to.
+// the remote address the relay should connect to.
 //
 // Privileged ports other than 80 and 443 are system services such as sshd and
 // the DNS stub, not development servers.
@@ -235,9 +311,10 @@ func parseListeners(out string) map[int]string {
 		if err != nil || (port < 1024 && port != 80 && port != 443) {
 			continue
 		}
-		addr := strings.Trim(local[:i], "[]")
-		// Drop the interface suffix, as in 127.0.0.53%lo.
-		addr, _, _ = strings.Cut(addr, "%")
+		// Drop the interface suffix before the brackets, as in
+		// [fd7a::1]%tailscale0 or 127.0.0.53%lo.
+		addr, _, _ := strings.Cut(local[:i], "%")
+		addr = strings.Trim(addr, "[]")
 
 		// Prefer 127.0.0.1, which reaches both wildcard and IPv4 loopback
 		// listeners, then ::1, then whatever specific address the service chose.

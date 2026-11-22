@@ -19,6 +19,7 @@ LISTEN 0      4096           [::1]:3000          [::]:*
 LISTEN 0      4096       127.0.0.1:3000       0.0.0.0:*
 LISTEN 0      4096   100.101.1.2%tailscale0:4443 0.0.0.0:*
 LISTEN 0      4096   [fd7a:115c::1]:7000         [::]:*
+LISTEN 0      4096   [fd7a:115c::2]%tailscale0:45206 [::]:*
 `
 	want := map[int]string{
 		// Wildcard and IPv4 loopback listeners are reached through 127.0.0.1,
@@ -32,6 +33,8 @@ LISTEN 0      4096   [fd7a:115c::1]:7000         [::]:*
 		// A listener on one specific address is reached at that address.
 		4443: "100.101.1.2",
 		7000: "[fd7a:115c::1]",
+		// The interface suffix is dropped, leaving one pair of brackets.
+		45206: "[fd7a:115c::2]",
 		// System services on privileged ports, such as sshd on 22 and the DNS
 		// stub on 53, are left out.
 	}
