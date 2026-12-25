@@ -43,47 +43,51 @@ func main() {
 		log.Fatalf("-x: %v", err)
 	}
 	log.SetFlags(log.Ltime)
-	if err := run(flag.Arg(0), skip, *interval); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, flag.Arg(0), skip, *interval); ctx.Err() == nil {
 		log.Fatal(err)
 	}
 }
 
-func run(host string, skip map[int]bool, interval time.Duration) error {
+// run mirrors host until ctx or the ssh connection ends, and returns which.
+func run(ctx context.Context, host string, skip map[int]bool, interval time.Duration) error {
 	dir, err := os.MkdirTemp("", "portmirror")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	s := session{host: host, socket: filepath.Join(dir, "ctl")}
+
+	// connected ends with ctx or with the master, whichever ends first, and stops
+	// every ssh client of the master.
+	connected, disconnect := context.WithCancelCause(ctx)
+	defer disconnect(nil)
+	s := session{connected: connected, host: host, socket: filepath.Join(dir, "ctl")}
 
 	// The master keeps the terminal so ssh can prompt for a password or host key.
-	master := exec.Command("ssh", "-M", "-S", s.socket, "-N", "-o", "ControlPersist=no", host)
+	// The keepalives end it within 20 seconds of losing the network.
+	master := exec.CommandContext(ctx, "ssh", "-M", "-S", s.socket, "-N",
+		"-o", "ControlPersist=no", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", host)
 	master.Stdin, master.Stdout, master.Stderr = os.Stdin, os.Stdout, os.Stderr
+	// SIGTERM lets ssh restore the terminal it may be prompting on, but on a dead
+	// network ssh then still waits for the host.
+	master.Cancel = func() error { return master.Process.Signal(syscall.SIGTERM) }
+	master.WaitDelay = time.Second
 	if err := master.Start(); err != nil {
 		return err
 	}
-	// exited closes once the master ends, after masterErr holds its result.
-	var masterErr error
 	exited := make(chan struct{})
 	go func() {
-		masterErr = master.Wait()
+		disconnect(fmt.Errorf("ssh connection closed: %v", master.Wait()))
 		close(exited)
 	}()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	// Closing the master also ends every relay that runs through it.
-	defer func() {
-		_ = master.Process.Signal(syscall.SIGTERM)
-		<-exited
-	}()
+	// The end of the master also ends every relay that runs through it.
+	defer func() { <-exited }()
 
 	for !s.ready() {
 		select {
-		case <-ctx.Done():
-			return nil
-		case <-exited:
-			return fmt.Errorf("ssh exited before connecting: %v", masterErr)
+		case <-connected.Done():
+			return context.Cause(connected)
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
@@ -93,16 +97,17 @@ func run(host string, skip map[int]bool, interval time.Duration) error {
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
-		if want, err := s.listeners(); err != nil {
+		want, err := s.listeners()
+		if connected.Err() != nil {
+			return context.Cause(connected)
+		}
+		if err != nil {
 			log.Printf("scan failed: %v", err)
 		} else {
 			m.reconcile(want)
 		}
 		select {
-		case <-ctx.Done():
-			return nil
-		case <-exited:
-			return fmt.Errorf("ssh connection closed: %v", masterErr)
+		case <-connected.Done():
 		case <-tick.C:
 		}
 	}
@@ -110,14 +115,19 @@ func run(host string, skip map[int]bool, interval time.Duration) error {
 
 // session runs commands through an ssh ControlMaster socket, so each call
 // reuses the one authenticated connection.
+// The commands end with connected.
 type session struct {
-	host   string
-	socket string
+	connected context.Context
+	host      string
+	socket    string
 }
 
+// command runs ssh so that it reaches the host only through the master.
+// It reads no config, where a ControlMaster setting would make it log in on its
+// own, and once the master is gone it fails instead of connecting by itself.
 func (s session) command(args ...string) *exec.Cmd {
-	full := append([]string{"-S", s.socket}, args...)
-	return exec.Command("ssh", append(full, s.host)...)
+	full := append([]string{"-F", "none", "-o", "ProxyCommand=false", "-S", s.socket}, args...)
+	return exec.CommandContext(s.connected, "ssh", append(full, s.host)...)
 }
 
 func (s session) ready() bool {
