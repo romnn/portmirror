@@ -42,7 +42,8 @@ Press Ctrl-C to close every forward.
   jump hosts and Tailscale SSH all apply, and it can prompt for a password.
 - Every interval it runs `ss -Htln` on the remote, then opens or closes a local listener per port.
   Each connection is relayed by an `ssh -W` client of the master, so no new authentication happens.
-- Listeners bind both `127.0.0.1` and `::1`, because macOS resolves `*.localhost` to `::1` first.
+- Listeners bind `127.0.0.1` and, unless IPv6 is turned off, `::1`, because macOS resolves
+  `*.localhost` to `::1` first.
 - Ports 80 and 443 listen on every interface, because macOS lets a normal user bind a port below
   1024 only there, and connections from other machines are closed unanswered. With the macOS
   firewall on, you may be asked once to allow `portmirror` incoming connections.

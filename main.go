@@ -165,18 +165,33 @@ func (f forward) close() {
 // loopback peers.
 // Other ports listen on both loopback addresses, because macOS resolves
 // *.localhost to ::1 before 127.0.0.1.
-func listenAddrs(port int) []string {
+// A machine with IPv6 turned off has no ::1.
+func listenAddrs(port int) ([]string, error) {
 	p := strconv.Itoa(port)
 	if port < 1024 {
-		return []string{":" + p}
+		return []string{":" + p}, nil
 	}
-	return []string{net.JoinHostPort("127.0.0.1", p), net.JoinHostPort("::1", p)}
+	local, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	var addrs []string
+	for _, addr := range local {
+		if ip, _, _ := strings.Cut(addr.String(), "/"); ip == "127.0.0.1" || ip == "::1" {
+			addrs = append(addrs, net.JoinHostPort(ip, p))
+		}
+	}
+	return addrs, nil
 }
 
 func (s session) open(port int, target string) (forward, error) {
+	addrs, err := listenAddrs(port)
+	if err != nil {
+		return forward{}, err
+	}
 	f := forward{target: target}
 	remote := fmt.Sprintf("%s:%d", target, port)
-	for _, addr := range listenAddrs(port) {
+	for _, addr := range addrs {
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			f.close()
@@ -326,13 +341,15 @@ func parseListeners(out string) map[int]string {
 		addr, _, _ := strings.Cut(local[:i], "%")
 		addr = strings.Trim(addr, "[]")
 
-		// Prefer 127.0.0.1, which reaches both wildcard and IPv4 loopback
-		// listeners, then ::1, then whatever specific address the service chose.
+		// Prefer 127.0.0.1, then ::1, then whatever specific address the
+		// service chose.
+		// ss prints a listener for both families as * and one for IPv6 alone
+		// as [::], which 127.0.0.1 does not reach.
 		var c choice
 		switch addr {
-		case "*", "0.0.0.0", "::", "127.0.0.1", "::ffff:127.0.0.1":
+		case "*", "0.0.0.0", "127.0.0.1", "::ffff:127.0.0.1":
 			c = choice{"127.0.0.1", 0}
-		case "::1":
+		case "::", "::1":
 			c = choice{"[::1]", 1}
 		default:
 			if strings.Contains(addr, ":") {
