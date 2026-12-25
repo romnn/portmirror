@@ -62,11 +62,11 @@ func run(ctx context.Context, host string, skip map[int]bool, interval time.Dura
 	// every ssh client of the master.
 	connected, disconnect := context.WithCancelCause(ctx)
 	defer disconnect(nil)
-	s := session{connected: connected, host: host, socket: filepath.Join(dir, "ctl")}
+	s := session{connected: connected, host: host, dir: dir}
 
 	// The master keeps the terminal so ssh can prompt for a password or host key.
 	// The keepalives end it within 20 seconds of losing the network.
-	master := exec.CommandContext(ctx, "ssh", "-M", "-S", s.socket, "-N",
+	master := exec.CommandContext(ctx, "ssh", "-M", "-S", s.control(), "-N",
 		"-o", "ControlPersist=no", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", host)
 	master.Stdin, master.Stdout, master.Stderr = os.Stdin, os.Stdout, os.Stderr
 	// SIGTERM lets ssh restore the terminal it may be prompting on, but on a dead
@@ -116,17 +116,22 @@ func run(ctx context.Context, host string, skip map[int]bool, interval time.Dura
 // session runs commands through an ssh ControlMaster socket, so each call
 // reuses the one authenticated connection.
 // The commands end with connected.
+// dir holds the control socket and a socket for each forwarded port.
 type session struct {
 	connected context.Context
 	host      string
-	socket    string
+	dir       string
+}
+
+func (s session) control() string {
+	return filepath.Join(s.dir, "ctl")
 }
 
 // command runs ssh so that it reaches the host only through the master.
 // It reads no config, where a ControlMaster setting would make it log in on its
 // own, and once the master is gone it fails instead of connecting by itself.
 func (s session) command(args ...string) *exec.Cmd {
-	full := append([]string{"-F", "none", "-o", "ProxyCommand=false", "-S", s.socket}, args...)
+	full := append([]string{"-F", "none", "-o", "ProxyCommand=false", "-S", s.control()}, args...)
 	return exec.CommandContext(s.connected, "ssh", append(full, s.host)...)
 }
 
@@ -146,13 +151,18 @@ func (s session) listeners() (map[int]string, error) {
 }
 
 // forward is one mirrored port: local listeners whose connections are relayed
-// to target on the remote host.
+// to socket, where the master takes them on to target on the remote host.
 type forward struct {
 	target    string
+	socket    string
 	listeners []net.Listener
 }
 
-func (f forward) close() {
+func (f forward) spec(port int) string {
+	return fmt.Sprintf("%s:%s:%d", f.socket, f.target, port)
+}
+
+func (f forward) stopListening() {
 	for _, ln := range f.listeners {
 		_ = ln.Close()
 	}
@@ -189,21 +199,33 @@ func (s session) open(port int, target string) (forward, error) {
 	if err != nil {
 		return forward{}, err
 	}
-	f := forward{target: target}
-	remote := fmt.Sprintf("%s:%d", target, port)
+	f := forward{target: target, socket: filepath.Join(s.dir, strconv.Itoa(port))}
 	for _, addr := range addrs {
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
-			f.close()
+			f.stopListening()
 			return forward{}, err
 		}
 		f.listeners = append(f.listeners, ln)
-		go s.serve(ln, remote)
+	}
+	if out, err := s.command("-O", "forward", "-L", f.spec(port)).CombinedOutput(); err != nil {
+		f.stopListening()
+		return forward{}, fmt.Errorf("%v: %s", err, bytes.TrimSpace(out))
+	}
+	for _, ln := range f.listeners {
+		go serve(ln, f.socket)
 	}
 	return f, nil
 }
 
-func (s session) serve(ln net.Listener, remote string) {
+func (s session) close(port int, f forward) {
+	f.stopListening()
+	_ = s.command("-O", "cancel", "-L", f.spec(port)).Run()
+	// The master leaves the socket file behind and could not listen on it again.
+	_ = os.Remove(f.socket)
+}
+
+func serve(ln net.Listener, socket string) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -212,37 +234,35 @@ func (s session) serve(ln net.Listener, remote string) {
 			}
 			return
 		}
-		go s.relay(conn, remote)
+		go relay(conn.(*net.TCPConn), socket)
 	}
 }
 
-// relay copies one connection to remote through an `ssh -W` client of the
-// master.
-func (s session) relay(conn net.Conn, remote string) {
+// relay copies one connection to the master's socket and back.
+// Each direction closes on its own, so an upload goes on after the response
+// has ended.
+func relay(conn *net.TCPConn, socket string) {
 	defer func() { _ = conn.Close() }()
 	// Wildcard listeners also accept connections from other machines, which
 	// must not reach the remote host's private services.
 	if peer, ok := conn.RemoteAddr().(*net.TCPAddr); !ok || !peer.IP.IsLoopback() {
 		return
 	}
-	cmd := s.command("-W", remote)
-	stdin, err := cmd.StdinPipe()
+	master, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: socket, Net: "unix"})
 	if err != nil {
+		log.Printf("! %s: %v", conn.LocalAddr(), err)
 		return
 	}
-	var stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = conn, &stderr
-	if err := cmd.Start(); err != nil {
-		log.Printf("! %s: %v", remote, err)
-		return
-	}
+	defer func() { _ = master.Close() }()
+	uploaded := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(stdin, conn)
-		_ = stdin.Close()
+		_, _ = io.Copy(master, conn)
+		_ = master.CloseWrite()
+		close(uploaded)
 	}()
-	if err := cmd.Wait(); err != nil {
-		log.Printf("! %s: %s", remote, strings.TrimSpace(stderr.String()))
-	}
+	_, _ = io.Copy(conn, master)
+	_ = conn.CloseWrite()
+	<-uploaded
 }
 
 type mirror struct {
@@ -260,7 +280,7 @@ func (m *mirror) reconcile(want map[int]string) {
 		if want[port] == f.target {
 			continue
 		}
-		f.close()
+		m.close(port, f)
 		delete(m.active, port)
 		log.Printf("- %d", port)
 	}
