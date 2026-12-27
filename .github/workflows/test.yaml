@@ -1,0 +1,72 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/SchemaStore/schemastore/refs/heads/master/src/schemas/json/github-workflow.json
+name: test
+on:
+    push:
+        branches: [main]
+    workflow_call: {}
+    pull_request:
+        types: [opened, synchronize, reopened]
+
+concurrency:
+    group: test-${{ github.event.pull_request.number || github.run_id }}
+    cancel-in-progress: true
+
+env:
+    MISE_GITHUB_TOKEN: ${{ github.token }}
+    MISE_AUTO_INSTALL: "0"
+    MISE_HTTP_RETRIES: "12"
+
+jobs:
+    test:
+        name: test (${{ matrix.os }})
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, macos-latest]
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: >-
+                  mise install task aqua:nextest-rs/nextest/cargo-nextest
+                  github:romnn/cargo-feature-combinations
+            - uses: dtolnay/rust-toolchain@stable
+            # The cache holds bindings generated from the image's system headers, which their build
+            # scripts never regenerate, so every runner image gets its own cache.
+            - name: Name the runner image
+              shell: bash
+              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ env.RUNNER_IMAGE }}
+                  cache-on-failure: true
+            - name: Feature-combination tests
+              run: task test:fc
+
+    publish:
+        name: publish (dry-run)
+        runs-on: ubuntu-24.04
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@v7
+            - uses: dtolnay/rust-toolchain@stable
+            # The cache holds bindings generated from the image's system headers, which their build
+            # scripts never regenerate, so every runner image gets its own cache.
+            - name: Name the runner image
+              shell: bash
+              run: echo "RUNNER_IMAGE=$ImageOS" >> "$GITHUB_ENV"
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ env.RUNNER_IMAGE }}
+                  cache-on-failure: true
+            - name: Publish crates (dry-run)
+              uses: romnn/publish-crates@main
+              with:
+                  dry-run: true
+                  resolve-versions: true

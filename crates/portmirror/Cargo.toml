@@ -1,0 +1,31 @@
+[package]
+name = "portmirror"
+description = "Mirror every TCP port a remote Linux host listens on over one ssh connection"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+color-eyre = "0.6"
+humantime = "2"
+nix = { version = "0.32", features = ["net", "signal"] }
+socket2 = "0.6"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["chrono"] }
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0"
+
+[dev-dependencies]
+indoc = "2"
+similar-asserts = "2"
+
+[lints]
+workspace = true
