@@ -1,5 +1,9 @@
 # portmirror
 
+[![build status](https://img.shields.io/github/actions/workflow/status/romnn/portmirror/build.yaml?branch=main&label=build)](https://github.com/romnn/portmirror/actions/workflows/build.yaml)
+[![test status](https://img.shields.io/github/actions/workflow/status/romnn/portmirror/test.yaml?branch=main&label=test)](https://github.com/romnn/portmirror/actions/workflows/test.yaml)
+[![dependency status](https://deps.rs/repo/github/romnn/portmirror/status.svg)](https://deps.rs/repo/github/romnn/portmirror)
+
 Forward every TCP port a remote Linux host listens on to the same port on your machine, over one
 ssh connection, and keep the set in sync as services start and stop.
 
@@ -10,8 +14,14 @@ already resolve `*.localhost` to loopback.
 
 ## Install
 
+Pick one:
+
 ```sh
-go install github.com/romnn/portmirror@latest
+# With Homebrew
+brew install --cask romnn/tap/portmirror
+
+# From source, which compiles it and takes a minute
+cargo install --locked portmirror
 ```
 
 ## Usage
@@ -31,10 +41,10 @@ portmirror -x 5432,6379 user@devbox    # skip some ports
 
 Press Ctrl-C to close every forward.
 
-| Flag | Default | Meaning                                       |
-| ---- | ------- | --------------------------------------------- |
-| `-x` |         | Comma-separated remote ports to skip          |
-| `-i` | `2s`    | How often to rescan the remote's listen ports |
+| Flag               | Default | Meaning                                       |
+| ------------------ | ------- | --------------------------------------------- |
+| `-x`, `--exclude`  |         | Comma-separated remote ports to skip          |
+| `-i`, `--interval` | `2s`    | How often to rescan the remote's listen ports |
 
 ## How it works
 
@@ -57,7 +67,7 @@ Press Ctrl-C to close every forward.
 
 ## Limitations
 
-- The remote must be Linux with `ss` (iproute2) installed.
+- The remote must be Linux with `ss` (iproute2) installed, and your machine Linux or macOS.
 - If the remote proxy serves HTTPS with a locally generated certificate authority, your machine has
   to trust that authority too.
 
